@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.skydive.iphone</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>skydive</string>
+				<string>iphoneuse</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing._tcp</string>
+		<string>_remotepairing-pairable-host._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Finds this phone's Remote Pairing service so the agent can control it, and lets it appear in Settings for on-device pairing.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Records voice prompts for the agent.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>SkydiveAppGroup</key>
+	<string>$(SKYDIVE_APP_GROUP)</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>location</string>
+	</array>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+</dict>
+</plist>
