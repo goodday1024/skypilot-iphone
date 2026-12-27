@@ -226,6 +226,10 @@ final class LLMSettings: ObservableObject {
     @Published var backgroundListeningEnabled: Bool {
         didSet { defaults.set(backgroundListeningEnabled, forKey: "backgroundListeningEnabled") }
     }
+    /// Use confirmed Qwen speech to start navigation before the sentence ends.
+    @Published var earlyVoiceActions: Bool {
+        didSet { defaults.set(earlyVoiceActions, forKey: "earlyVoiceActions") }
+    }
     /// Live voice talks to OpenAI's GPT-Live API directly (OpenRouter has no live endpoint).
     @Published var openAIKey: String { didSet { Keychain.set(openAIKey, for: "apiKey.openai") } }
     @Published var liveModel: String { didSet { defaults.set(liveModel, forKey: "liveModel") } }
@@ -257,6 +261,7 @@ final class LLMSettings: ObservableObject {
         voiceModel = defaults.string(forKey: "voiceModel") ?? Self.defaultVoiceModel(for: initialVoiceProvider)
         voiceLanguage = defaults.string(forKey: "voiceLanguage") ?? ""
         backgroundListeningEnabled = defaults.object(forKey: "backgroundListeningEnabled") as? Bool ?? true
+        earlyVoiceActions = defaults.object(forKey: "earlyVoiceActions") as? Bool ?? true
         openAIKey = Keychain.get("apiKey.openai") ?? ""
         liveModel = defaults.string(forKey: "liveModel") ?? "gpt-live-1"
         liveBackendModel = defaults.string(forKey: "liveBackendModel") ?? "gpt-6-luna"

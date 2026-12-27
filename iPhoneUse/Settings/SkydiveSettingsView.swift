@@ -695,7 +695,7 @@ struct VoiceSettingsView: View {
                             Text("持续语音监听")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(Color.sdText)
-                            Text("后台麦克风常开：每说完一句自动转成新要求；普通任务结束或停止后关闭，待命模式保持到说「结束本次任务」。")
+                            Text("普通任务结束后关闭麦克风。待命时持续监听，说「结束待命」即可退出。")
                                 .font(.system(size: 12))
                                 .foregroundStyle(Color.sdSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -704,6 +704,25 @@ struct VoiceSettingsView: View {
                     .tint(Color.sdAccent)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
+
+                    if settings.voiceRealtimeURL != nil {
+                        SettingsRowDivider()
+                        Toggle(isOn: $settings.earlyVoiceActions) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("边说边做")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Color.sdText)
+                                Text("听清应用名称后可以先打开，也能先回主屏幕。点按、输入和答复确认会等你说完。可能提前向对话模型发送已识别的文字和截图。")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.sdSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .tint(Color.sdAccent)
+                        .disabled(!settings.backgroundListeningEnabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
 
                     SettingsRowDivider()
 
@@ -848,12 +867,12 @@ struct VoiceSettingsView: View {
         if !settings.backgroundListeningEnabled {
             return "已关闭：仍可点输入框里的麦克风，手动录一段话。"
         }
+        if let error = listener.lastError { return error }
         if listener.isListening {
             if !listener.partialTranscript.isEmpty { return "正在听：\(listener.partialTranscript)" }
             if listener.isTranscribing { return "正在转写刚说的话…" }
             return "实时监听中 · 直接说新要求（任务结束或退出待命前麦克风会一直占用）"
         }
-        if let error = listener.lastError { return error }
         if settings.voiceConfig == nil { return "配置好转写服务商、API Key 和模型后，任务开始时自动开启。" }
         return "等待任务开始或开启待命；开始后会自动开启后台监听。"
     }
@@ -866,7 +885,7 @@ struct VoiceSettingsView: View {
             if settings.voiceConfig?.realtimeURL == nil {
                 return "请填写阿里云百炼 API Key；实时 WebSocket 端点会自动推导。"
             }
-            return "使用 \(settings.voiceModel) 实时流式转写：WebSocket 持续发送 16 kHz PCM，服务端 VAD 自动断句。模型的对话回复会被忽略，只取输入音频的转写结果。"
+            return "使用 \(settings.voiceModel) 实时转写。回到首页开启「待命」，或在任务进行时直接说话。输入框的麦克风只用于录制草稿。"
         }
         if settings.voiceConfig == nil {
             if resolved == .custom { return "请填写兼容 /audio/transcriptions 的 Base URL、模型和可选的 API Key。" }
@@ -874,6 +893,6 @@ struct VoiceSettingsView: View {
                 ? "请先在「模型 API Key」中填写当前对话服务商的 Key。"
                 : "请填写 \(resolved.title) 的 API Key。"
         }
-        return "使用 \(resolved.title) 的 \(settings.voiceModel) 转写。OpenAI 兼容接口使用 multipart，OpenRouter 使用其 input_audio JSON 格式。"
+        return "使用 \(resolved.title) 的 \(settings.voiceModel) 逐句转写。要边说边做，请选择阿里云百炼的 Qwen 实时语音模型。"
     }
 }

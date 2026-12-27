@@ -563,7 +563,10 @@ private struct HomeScreen: View {
             if agent.isRunning { return "正在执行上一条要求 · 可以随时补充；说「结束本次任务」退出" }
             return "已回到主屏幕，直接说出要求；可随时补充，说「结束本次任务」退出。"
         }
-        return "开启后回到主屏幕，持续等你开口；没有要求时不调用模型。"
+        if llm.backgroundListeningEnabled && llm.earlyVoiceActions && llm.voiceConfig?.realtimeURL != nil {
+            return "开启后回到主屏幕。试着说「打开备忘录，然后找一下昨天的笔记」，说话时就能先打开应用。"
+        }
+        return "开启后回到主屏幕，持续等你开口。没有要求时不调用模型。"
     }
 
     private var standbyPanel: some View {

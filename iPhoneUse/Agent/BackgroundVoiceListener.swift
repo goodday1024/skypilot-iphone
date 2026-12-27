@@ -3,11 +3,8 @@ import Foundation
 
 /// Always-on voice steering while a task runs, plus idle wake-word-free commands in 「待命」.
 ///
-/// Unlike `VoiceRecorder` (manual press-to-talk, one clip), this keeps a record-capable audio
-/// session alive in the background, detects speech with a small energy/noise-floor VAD, cuts
-/// utterances on silence, sends each utterance to the configured transcription provider, and
-/// hands the text to `PhoneAgent.steer` as soon as it arrives. The configured provider is used for
-/// every utterance; no audio is stored or sent anywhere else.
+/// Qwen streams speech events to PhoneAgent as audio arrives. File-based providers
+/// use local voice activity detection and deliver one final transcript per utterance.
 @MainActor
 final class BackgroundVoiceListener: ObservableObject {
     static let shared = BackgroundVoiceListener()
@@ -17,6 +14,7 @@ final class BackgroundVoiceListener: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var lastHeard: String?
     @Published private(set) var partialTranscript = ""
+    private var speechWatchdog: Task<Void, Never>?
 
     private var engine = AVAudioEngine()
     private var wantsToListen = false
@@ -122,6 +120,7 @@ final class BackgroundVoiceListener: ObservableObject {
         reconnectTask = nil
         realtimeSession?.close()
         realtimeSession = nil
+        resetSpeech()
         pendingWAV.removeAll()
         isTranscribing = false
         isListening = false
@@ -263,7 +262,7 @@ final class BackgroundVoiceListener: ObservableObject {
 
     private func startRealtimeSession(config: VoiceConfig) {
         realtimeSession?.close()
-        partialTranscript = ""
+        resetSpeech()
         let session = QwenRealtimeSession(config: config)
         let sessionGeneration = generation
         session.onReady = { [weak self] in
@@ -271,25 +270,20 @@ final class BackgroundVoiceListener: ObservableObject {
             self.lastError = nil
             AgentTrace.log("qwen: ready")
         }
-        session.onTranscript = { [weak self] text in
-            guard let self, self.wantsToListen, self.generation == sessionGeneration else { return }
-            self.lastHeard = text
-            self.partialTranscript = ""
-            self.lastError = nil
-            AgentTrace.log("qwen: transcript received")
-            PhoneAgent.shared.receiveVoice(text)
-        }
-        session.onPartial = { [weak self] text in
-            guard let self, self.generation == sessionGeneration else { return }
-            self.partialTranscript = text
+        session.onSpeech = { [weak self, weak session] event in
+            guard let self, self.wantsToListen, self.generation == sessionGeneration,
+                  self.realtimeSession === session else { return }
+            self.handleSpeech(event)
         }
         session.onError = { [weak self] message in
             guard let self, self.generation == sessionGeneration else { return }
+            self.resetSpeech()
             self.lastError = "实时语音：\(message)"
             AgentTrace.log("qwen: error \(message)")
         }
         session.onDisconnect = { [weak self] message in
             guard let self, self.wantsToListen, self.generation == sessionGeneration else { return }
+            self.resetSpeech()
             self.lastError = "实时语音断开：\(message)，正在重连…"
             AgentTrace.log("qwen: disconnect \(message)")
             self.scheduleRealtimeReconnect(generation: sessionGeneration)
@@ -298,11 +292,50 @@ final class BackgroundVoiceListener: ObservableObject {
         session.connect()
     }
 
+    private func handleSpeech(_ event: SpeechEvent) {
+        let agent = PhoneAgent.shared
+        switch event {
+        case .final(_, let text) where !text.isEmpty:
+            lastHeard = text
+            lastError = nil
+        case .failed(_, let message): lastError = "实时语音：\(message)"
+        default: break
+        }
+        agent.receiveSpeech(event)
+        partialTranscript = agent.speech.preview
+        if !agent.speech.pending {
+            speechWatchdog?.cancel()
+            speechWatchdog = nil
+        } else if speechWatchdog == nil {
+            // Do not leave the task blocked if the server drops a final without closing the socket.
+            speechWatchdog = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled else { return }
+                    for id in agent.speech.expired(at: .now) {
+                        self.handleSpeech(.failed(id, "转写超时，请重说"))
+                    }
+                }
+            }
+        }
+    }
+
+    func clearSpeechPreview() {
+        speechWatchdog?.cancel()
+        speechWatchdog = nil
+        partialTranscript = ""
+    }
+
+    private func resetSpeech() {
+        clearSpeechPreview()
+        PhoneAgent.shared.discardSpeech()
+    }
+
     private func scheduleRealtimeReconnect(generation sessionGeneration: Int) {
         guard wantsToListen, generation == sessionGeneration, reconnectTask == nil else { return }
         reconnectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.reconnectTask = nil
             guard self.wantsToListen, self.generation == sessionGeneration,
                   let config = LLMSettings.shared.voiceConfig, config.realtimeURL != nil else { return }
@@ -355,6 +388,7 @@ final class BackgroundVoiceListener: ObservableObject {
         if type == .ended, wantsToListen, isListening {
             restartAfterInterruption()
         } else if type == .began {
+            resetSpeech()
             lastError = "麦克风被系统占用（例如来电或其他录音），正在等待恢复…"
         }
     }
@@ -365,9 +399,11 @@ final class BackgroundVoiceListener: ObservableObject {
     }
 
     private func restartAfterInterruption() {
+        resetSpeech()
+        let restartGeneration = generation
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
-            guard let self, self.wantsToListen else { return }
+            guard let self, self.wantsToListen, restartGeneration == self.generation else { return }
             self.teardownEngine(deactivate: false)
             do {
                 try self.beginEngine()

@@ -74,13 +74,12 @@ iOS 27 起，系统设置里的 **设置 → 隐私与安全性 → 开发者模
 
 - 每次决策前都取 **LiveScreen 的最新 HEVC 解码帧**（而不是 0.9 秒前的旧 PNG）；模型看到的是动作发生后的新画面。
 - 普通情况下每一步：最新截图 → 模型工具调用 → 执行点击/滑动/输入/开 App → 下一步再看最新画面。
-- **持续后台实时监听（普通任务 + 待命）**：设置 → 语音输入 →「持续语音监听」默认开启。任务一启动（或开启下方的「待命」），App 就保持一个录音音频会话（系统状态栏会显示橙点），切到备忘录、设置或其他 App、甚至锁屏后，Mic 仍在后台采集；检测到一句话说完后立即转写。普通任务中转写文本作为 **steer**，取消在途模型请求并用最新画面重试。普通任务结束/停止后关闭麦克风；待命模式保持到退出。
-  - 阿里云百炼的 `qwen-audio-3.1-realtime-flash` 走 **Qwen-Audio-Realtime WebSocket**（持续 PCM 音频帧、服务端 VAD、增量转写）；其它服务商用本地 VAD 切句，再把每句上传到 `/audio/transcriptions`。
-  - 普通首页空闲时不会监听；开启「待命」后会在主屏幕持续监听，见下节。也可以在输入框里点麦克风手动录一段（只在未启用持续监听时）。
-  - 监听中模型看到的对话回复会被忽略，只取 `conversation.item.input_audio_transcription.completed` 的转写文本。
-  - 如果模型请求还在飞，**立刻取消这次请求**，丢弃草稿回合并用最新截图 + 新要求重试（`PhoneAgent.decideWhileListening`）；
-  - 如果动作刚执行完，下一步会把新要求带进上下文。
-- 这依赖 `PhoneAgent` 的 `steerEpoch`；竞速逻辑在 `decideWhileListening` 中实现。模型可以继续调用工具，也可以 `ask_user_question` 等待你的回答；这两条路径输入框共用。
+- **边说边做**适用于百炼 Qwen 实时语音。进入 **设置 → 语音输入**，选择阿里云百炼，填好 Key，开启「持续语音监听」和「边说边做」（默认开启）。回首页开启「待命」，或者在任务进行中直接说话。输入框的麦克风仍用于录制可编辑的草稿。
+  - 试着连贯地说「打开备忘录，然后找一下我昨天写的购物清单」。听清「打开备忘录」时就可以启动应用。你继续说，整句话会作为同一个任务处理。若你中途改口，未执行的旧决定会作废。已经打开的应用不会自动切回。
+  - 每句话最多提前执行一次导航，只支持打开明确点名、能唯一匹配的已安装应用，或按明确口令回主屏幕。直接口令在本机匹配。其他明确提到应用的说法可提前把已识别的文字和截图发给所选对话模型，可能增加模型费用。模型只能建议打开应用或等待，客户端还会核对应用名。
+  - 你开口时，正在进行的模型判断可以被打断。点按、滑动、输入、回答确认问题和结束任务都等整句转写完成。识别结果来得晚、指令过短或应用名有歧义时，按整句执行。关闭「边说边做」即可只用最终转写。
+  - 实时通道按 Qwen 的 `item_id` 合并多次增量，`text` 用于提前导航，`stash` 只作预览。最终使用 `completed.transcript`。只处理用户的输入语音，忽略模型的语音回复。其他转写服务商仍使用本地断句和文件上传。
+- 普通任务结束或停止后关闭麦克风，待命模式保持到退出。普通首页空闲时不会监听。任务中补充的指令会通过 `steerEpoch` 中断旧请求，在新画面上继续判断。
 - 每一步截图都会保存到 `Documents/shots/`，在任务时间线里可点开看；轨迹也打上 tap/swipe 的触点标记。
 - **LiveScreen 帧超过 3 秒没有更新时，`agentScreenshot` 会改取一次 CoreDevice 的新 PNG 截图**，随后自动重启 LiveScreen，避免模型盯着冻结旧帧、反复用 `open_app` 测手机。若 CoreDevice 截图本身报 `BrokenPipe/channel closed`，`captureScreenshot` 会重试 3 次：停止屏幕流 → 重建 tunnel（必要时 `Connection.connect(force:)`）→ 重启 LiveScreen 再截图，不再一报错就结束任务。
 
@@ -234,6 +233,8 @@ xcodebuild -project Skydive.xcodeproj -scheme Skydive -configuration Debug \
 
 ## 测试与复现
 
+- 流式语音回归测试只需 Swift 和 Foundation，在仓库根目录运行 `swiftc iPhoneUse/Agent/StreamingSpeech.swift Tests/StreamingSpeechTests.swift -o /tmp/sky-speech-tests && /tmp/sky-speech-tests`。覆盖增量替换、乱序、重复、取消、超时、应用匹配和工具限制。
+- 真机验证「边说边做」时，连续说「打开设置，然后看看通用里的本机信息」。观察说完前是否已打开设置，任务里应只有一条完整用户指令。再试试中途说「不对，先别点了」。这项新增功能尚未完成真机时延验证。
 - 模拟器 UI 测试源码位于 [`UITests/`](UITests/)；测试辅助工程需要用 xcodegen 生成。
 - 真机控制脚本（无需 LLM）：用 `xcrun devicectl device process launch ... -- -agentScript 'wait 1; shot a; open com.apple.mobilenotes; wait 2; shot b; home'` 启动，日志和截图写到 App 的 `Documents/`。
 - 真机粘贴脚本：`-agentScript 'open com.apple.mobilenotes; wait 2; tap 0.9 0.958; wait 2; paste 你好…'`（先用 `-disableBackgroundListening YES` 避免脚本期间启用监听）——系统会弹「允许粘贴」，允许后文字进入文本框。

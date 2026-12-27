@@ -7,9 +7,7 @@ import Foundation
 /// events; we forward only those transcripts to the agent, ignoring the model's conversational
 /// responses (session.update sets modalities ["text"] and asks the model to act as a relay).
 ///
-/// For manual press-to-talk the same session is used one-shot: feed the recorded PCM, append
-/// a short tail of silence so server VAD closes the utterance, collect the transcription events,
-/// then close.
+/// Manual press-to-talk commits a recorded clip and consumes final text only.
 enum QwenRealtimeTurnMode {
     case serverVAD
     case pushToTalk
@@ -18,8 +16,7 @@ enum QwenRealtimeTurnMode {
 @MainActor
 final class QwenRealtimeSession {
     var onReady: (() -> Void)?
-    var onTranscript: ((String) -> Void)?
-    var onPartial: ((String) -> Void)?
+    var onSpeech: ((SpeechEvent) -> Void)?
     var onError: ((String) -> Void)?
     var onDisconnect: ((String) -> Void)?
 
@@ -35,7 +32,6 @@ final class QwenRealtimeSession {
     private var pendingAudio = Data()
     private var closed = false
     private var started = false
-    private var partialByItem: [String: String] = [:]
 
     init(config: VoiceConfig, turnMode: QwenRealtimeTurnMode = .serverVAD) {
         self.config = config
@@ -186,28 +182,13 @@ final class QwenRealtimeSession {
             }
             onReady?()
 
-        case "conversation.item.input_audio_transcription.delta":
-            let item = json["item_id"] as? String ?? "_"
-            let preview = (json["text"] as? String ?? "") + (json["stash"] as? String ?? "")
-            partialByItem[item] = preview
-            onPartial?(preview)
-
-        case "conversation.item.input_audio_transcription.completed":
-            AgentTrace.log("qwen server: transcription.completed")
-            let item = json["item_id"] as? String ?? "_"
-            partialByItem.removeValue(forKey: item)
-            onPartial?("")
-            let transcript = (json["transcript"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !transcript.isEmpty { onTranscript?(transcript) }
-
         case "error":
             let err = json["error"] as? [String: Any]
             let message = err?["message"] as? String ?? "Qwen Realtime 返回错误"
             onError?(message)
 
         default:
-            break // responses and audio output are intentionally ignored
+            if let event = SpeechEvent(qwen: json) { onSpeech?(event) }
         }
     }
 
@@ -223,13 +204,18 @@ final class QwenRealtimeSession {
 
     // MARK: - Manual press-to-talk
 
-    /// Feeds a recorded PCM clip and resolves with its transcript. The realtime model transcribes
-    /// with server VAD; a tail of silence makes sure the final sentence is closed on the server.
+    /// Feeds a recorded PCM clip and resolves with its transcript after commit.
     func transcribeOnce(pcm: Data) async throws -> String {
         var transcripts: [String] = []
         var lastError: String?
         var disconnected: String?
-        onTranscript = { text in transcripts.append(text) }
+        onSpeech = { event in
+            switch event {
+            case .final(_, let text) where !text.isEmpty: transcripts.append(text)
+            case .failed(_, let message): lastError = message
+            default: break
+            }
+        }
         onError = { lastError = $0 }
         onDisconnect = { disconnected = $0 }
 

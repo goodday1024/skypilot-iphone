@@ -62,7 +62,7 @@ enum Decide {
 
     /// Adds the screenshot (full-size PNG/JPEG) to `messages`, asks the model, appends its reply.
     static func next(task: String, messages: inout [[String: Any]], screenshot raw: Data, step: Int,
-                     config: LLMConfig, ownerNotes: [String] = []) async throws -> Decision {
+                     config: LLMConfig, ownerNotes: [String] = [], navigationOnly: Bool = false) async throws -> Decision {
         let image = try shrink(raw)
         dropOldImages(&messages, keep: 2)
         var note = ""
@@ -76,7 +76,7 @@ enum Decide {
         ]])
 
         let t0 = Date()
-        let (reply, tier) = try await complete(messages: messages, config: config)
+        let (reply, tier) = try await complete(messages: messages, config: config, navigationOnly: navigationOnly)
         let timing = String(format: "llm %.1fs%@", Date().timeIntervalSince(t0), tier == "fast" ? " fast" : "")
         messages.append(reply)
         return Decision(reply: reply, image: image, timing: timing, tier: tier)
@@ -118,7 +118,7 @@ enum Decide {
     }
 
     /// One chat completion; returns the assistant message and the service tier that served it.
-    static func complete(messages: [[String: Any]], config: LLMConfig) async throws -> (reply: [String: Any], tier: String) {
+    static func complete(messages: [[String: Any]], config: LLMConfig, navigationOnly: Bool = false) async throws -> (reply: [String: Any], tier: String) {
         var request = URLRequest(url: config.chatURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 90
@@ -127,7 +127,10 @@ enum Decide {
         var body: [String: Any] = [
             "model": config.model,
             "messages": messages,
-            "tools": tools,
+            "tools": navigationOnly ? tools.filter {
+                guard let function = $0["function"] as? [String: Any], let name = function["name"] as? String else { return false }
+                return name == "open_app" || name == "wait"
+            } : tools,
             "tool_choice": "auto",
             "max_tokens": 1024,
         ]
@@ -202,7 +205,7 @@ enum Decide {
                 // at all. Retry with the model default once; never fail a task over the knob.
                 if effort == .off { reasoningRequired.insert(config.model) }
                 reasoningUnsupported.insert(hardKey)
-                return try await complete(messages: messages, config: config)
+                return try await complete(messages: messages, config: config, navigationOnly: navigationOnly)
             }
             throw NSError(domain: "agent", code: (response as? HTTPURLResponse)?.statusCode ?? 0,
                           userInfo: [NSLocalizedDescriptionKey: String(body.prefix(400))])
