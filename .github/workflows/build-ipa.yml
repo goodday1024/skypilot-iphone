@@ -1,0 +1,76 @@
+name: Build SkyPilot IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test streaming voice logic
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swiftc -swift-version 5 iPhoneUse/Agent/StreamingSpeech.swift Tests/StreamingSpeechTests.swift -o "$RUNNER_TEMP/speech-tests"
+          "$RUNNER_TEMP/speech-tests"
+
+      - name: Build idevice for iPhone and iPad
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+          bash scripts/build-idevice.sh
+          xcrun lipo iPhoneUse/idevice/libidevice_ffi.a -verify_arch arm64
+
+      - name: Build unsigned Release for physical devices
+        run: |
+          set -euo pipefail
+          # Resolve the keyboard framework using the runner's selected iOS SDK.
+          sed -i '' 's|path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR;|path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT;|' Skydive.xcodeproj/project.pbxproj
+          xcodebuild -quiet -project Skydive.xcodeproj -scheme Skydive \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" build
+
+      - name: Check bundles and package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/package/Payload" "$GITHUB_WORKSPACE/dist"
+          cd "$RUNNER_TEMP/package"
+          app=Payload/iPhoneUse.app
+          ditto "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/iPhoneUse.app" "$app"
+          for bundle in "$app" "$app"/PlugIns/{AgentWidget,TunnelProvider,SkydiveKeyboard}.appex; do
+            plutil -lint "$bundle/Info.plist"
+            plutil -extract CFBundleIdentifier raw "$bundle/Info.plist"
+            binary=$(plutil -extract CFBundleExecutable raw "$bundle/Info.plist")
+            test -x "$bundle/$binary"
+            xcrun lipo "$bundle/$binary" -verify_arch arm64
+            test ! -f "$bundle/embedded.mobileprovision"
+          done
+          ipa="$GITHUB_WORKSPACE/dist/SkyPilot-Realtime-unsigned.ipa"
+          /usr/bin/zip -qry "$ipa" Payload
+          unzip -tq "$ipa"
+          shasum -a 256 "$ipa"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SkyPilot-Realtime-unsigned
+          path: dist/SkyPilot-Realtime-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
