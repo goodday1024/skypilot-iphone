@@ -740,6 +740,16 @@ struct VoiceSettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
+
+                    if let timing = agent.voiceTiming {
+                        SettingsRowDivider()
+                        Text("上次语音 · " + timing)
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(Color.sdSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                    }
                 }
 
                 SettingsCard {

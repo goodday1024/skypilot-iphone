@@ -58,11 +58,37 @@ final class LiveScreen: @unchecked Sendable {
     /// The latest frame as JPEG, or nil when there's none (not started, not decodable yet, or broken).
     /// `maxAge` makes a stalled stream fall through to a fresh CoreDevice screenshot instead of
     /// freezing the agent on an old frame (e.g. after playback/full-screen transitions).
-    func jpeg(maxAge: TimeInterval = .infinity) -> Data? {
+    func jpeg(maxAge: TimeInterval = .infinity, after: Date? = nil) -> Data? {
         let (buffer, at): (CVPixelBuffer?, Date?) = lock.withLock { (latest, latestAt) }
         guard let buffer, let at else { return nil }
+        if let after, at <= after { return nil }
         if maxAge.isFinite, Date().timeIntervalSince(at) > maxAge { return nil }
         return Self.jpeg(buffer)
+    }
+
+    /// Sample a 12×16 grid of the decoded BGRA frame. Avoid JPEG encoding and
+    /// holding the reader lock while checking whether an animation has settled.
+    func sample(after: Date) -> (date: Date, pixels: [UInt8])? {
+        let (buffer, at) = lock.withLock { (latest, latestAt) }
+        guard let buffer, let at, at > after, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        var pixels = [UInt8]()
+        pixels.reserveCapacity(192)
+        for row in 0..<16 {
+            let y = (row * 2 + 1) * height / 32
+            for column in 0..<12 {
+                let x = (column * 2 + 1) * width / 24
+                let i = y * stride + 4 * x
+                let sum = Int(bytes[i]) + 2 * Int(bytes[i + 1]) + Int(bytes[i + 2])
+                pixels.append(UInt8(sum / 4))
+            }
+        }
+        return (at, pixels)
     }
 
     private func readLoop() {

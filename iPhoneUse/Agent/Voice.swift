@@ -2,8 +2,7 @@
 //  Voice.swift
 //  iPhoneUse
 //
-//  Voice prompts: records the mic to 16 kHz mono PCM in memory (no file, no encoder) and
-//  transcribes it in one call to OpenRouter's /audio/transcriptions.
+//  Manual voice drafts: stream to Qwen as we record, or upload a WAV at the end.
 //
 
 import AVFoundation
@@ -29,6 +28,7 @@ final class VoiceRecorder: ObservableObject {
 
     private var engine = AVAudioEngine()
     private var pcm = Data()
+    private var manualSession: QwenRealtimeSession?
 
     private init() {}
 
@@ -39,8 +39,9 @@ final class VoiceRecorder: ObservableObject {
             error = "Allow microphone access in Settings to use voice."
             return
         }
-        // Open the TLS connection now so the upload doesn't pay for it.
-        if let config = LLMSettings.shared.voiceConfig, config.realtimeURL == nil {
+        guard state == .idle, !Task.isCancelled else { return }
+        let config = LLMSettings.shared.voiceConfig
+        if let config, config.realtimeURL == nil {
             let endpoint = config.endpoint
             var warmUp = URLRequest(url: endpoint)
             warmUp.httpMethod = "HEAD"
@@ -54,15 +55,22 @@ final class VoiceRecorder: ObservableObject {
             pcm = Data()
             meter.levels = []
             try Self.installTap(on: engine.inputNode) { [weak self] chunk, level in
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self, self.state == .recording else { return }
                         self.pcm.append(chunk)
+                        self.manualSession?.streamRecording(self.pcm)
                         self.meter.levels = (self.meter.levels + [level]).suffix(Self.levelCount)
                     }
                 }
             }
             try engine.start()
+            if let config, config.realtimeURL != nil {
+                let socket = QwenRealtimeSession(config: config, turnMode: .pushToTalk)
+                manualSession = socket
+                socket.onError = { [weak socket] _ in socket?.close() }
+                socket.connect()
+            }
             state = .recording
         } catch {
             self.error = error.localizedDescription
@@ -75,16 +83,30 @@ final class VoiceRecorder: ObservableObject {
         guard state == .recording else { return nil }
         stopEngine()
         state = .transcribing
-        defer { state = .idle }
+        defer {
+            manualSession?.close()
+            manualSession = nil
+            pcm = Data()
+            state = .idle
+        }
         let settings = LLMSettings.shared
         guard let config = settings.voiceConfig else {
             error = "请先在设置 → 语音输入中配置转写服务商、API Key 和模型。"
             return nil
         }
+        if let manualSession, !manualSession.matches(config) {
+            error = "录音时转写配置已更改，请重新录制。"
+            return nil
+        }
         do {
             let text: String
             if config.realtimeURL != nil {
-                text = try await QwenRealtimeSession(config: config, turnMode: .pushToTalk).transcribeOnce(pcm: pcm)
+                // A disconnected socket has not committed anything yet. On a fresh
+                // socket the stream offset starts at zero, so no audio is lost.
+                if manualSession?.closed == true { manualSession = nil }
+                let socket = manualSession ?? QwenRealtimeSession(config: config, turnMode: .pushToTalk)
+                manualSession = socket
+                text = try await socket.transcribeOnce(pcm: pcm)
             } else {
                 text = try await Self.transcribe(wav: Self.wav(pcm), config: config)
             }

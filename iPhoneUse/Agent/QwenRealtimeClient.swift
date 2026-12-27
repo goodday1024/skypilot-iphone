@@ -30,8 +30,9 @@ final class QwenRealtimeSession {
     private var pendingMessages: [String] = []
     private var sendInFlight = false
     private var pendingAudio = Data()
-    private var closed = false
+    private(set) var closed = false
     private var started = false
+    private var recordedBytesQueued = 0
 
     init(config: VoiceConfig, turnMode: QwenRealtimeTurnMode = .serverVAD) {
         self.config = config
@@ -70,6 +71,8 @@ final class QwenRealtimeSession {
     }
 
     func close() {
+        pendingMessages.removeAll()
+        pendingAudio = Data()
         guard !closed else { return }
         closed = true
         receiveTask?.cancel()
@@ -99,7 +102,7 @@ final class QwenRealtimeSession {
             session["turn_detection"] = [
                 "type": "server_vad",
                 "threshold": 0.5,
-                "silence_duration_ms": 650,
+                "silence_duration_ms": LLMSettings.shared.earlyVoiceActions ? 400 : 650,
             ]
         case .pushToTalk:
             session["turn_detection"] = NSNull()
@@ -195,6 +198,8 @@ final class QwenRealtimeSession {
     private func fail(_ message: String) {
         guard !closed else { return }
         closed = true
+        pendingMessages.removeAll()
+        pendingAudio = Data()
         receiveTask?.cancel()
         socket?.cancel(with: .abnormalClosure, reason: nil)
         socket = nil
@@ -204,14 +209,33 @@ final class QwenRealtimeSession {
 
     // MARK: - Manual press-to-talk
 
-    /// Feeds a recorded PCM clip and resolves with its transcript after commit.
+    func matches(_ current: VoiceConfig) -> Bool {
+        config.realtimeURL == current.realtimeURL && config.apiKey == current.apiKey
+            && config.model == current.model && config.language == current.language
+    }
+
+    /// Queue just the new suffix of the recorder's PCM. Until session.updated the
+    /// complete recording stays in VoiceRecorder, outside the rolling VAD buffer.
+    func streamRecording(_ pcm: Data) {
+        guard turnMode == .pushToTalk, isReady, !closed else { return }
+        while recordedBytesQueued < pcm.count {
+            let end = min(recordedBytesQueued + 1280, pcm.count)
+            appendAudio(pcm.subdata(in: recordedBytesQueued..<end))
+            recordedBytesQueued = end
+        }
+    }
+
+    /// One manual commit produces one final transcript. It only populates a draft.
     func transcribeOnce(pcm: Data) async throws -> String {
-        var transcripts: [String] = []
+        defer { close() }
+        try Task.checkCancellation()
+        guard turnMode == .pushToTalk, !closed, !pcm.isEmpty else { throw voiceError("没有可转写的录音。") }
+        var transcript: String?
         var lastError: String?
         var disconnected: String?
         onSpeech = { event in
             switch event {
-            case .final(_, let text) where !text.isEmpty: transcripts.append(text)
+            case .final(_, let text): transcript = text
             case .failed(_, let message): lastError = message
             default: break
             }
@@ -222,42 +246,32 @@ final class QwenRealtimeSession {
         connect()
         let readyDeadline = Date().addingTimeInterval(12)
         while !isReady {
-            if let disconnected { close(); throw voiceError(disconnected) }
+            if let disconnected { throw voiceError(disconnected) }
+            if let lastError { throw voiceError(lastError) }
             if Date() > readyDeadline {
-                close()
-                throw voiceError(lastError ?? "Qwen Realtime 连接超时，请检查网络、API Key 和模型是否已开通。")
+                throw voiceError("Qwen Realtime 连接超时，请检查网络、API Key 和模型是否已开通。")
             }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(20))
         }
 
         // Manual mode uses push-to-talk: stream the recorded clip, commit it as one user message,
         // and (only if no transcript appears) trigger inference so the server processes the turn.
         // This avoids losing a one-shot clip at a server-side acoustic VAD boundary.
-        for offset in stride(from: 0, to: pcm.count, by: 1280) {
-            appendAudio(pcm.subdata(in: offset ..< min(1280 + offset, pcm.count)))
-        }
+        try Task.checkCancellation()
+        streamRecording(pcm)
         sendPayload(["type": "input_audio_buffer.commit"])
         let committedAt = Date()
         var requestedResponse = false
 
-        let start = Date()
-        var lastTranscriptAt: Date?
-        var lastCount = 0
-        while Date().timeIntervalSince(start) < 45 {
-            if let disconnected { close(); throw voiceError(disconnected) }
-            if transcripts.count != lastCount {
-                lastCount = transcripts.count
-                lastTranscriptAt = Date()
-            }
-            if !requestedResponse, transcripts.isEmpty, Date().timeIntervalSince(committedAt) > 1.2 {
+        while transcript == nil, lastError == nil, Date().timeIntervalSince(committedAt) < 45 {
+            if let disconnected { throw voiceError(disconnected) }
+            if !requestedResponse, Date().timeIntervalSince(committedAt) > 1.2 {
                 sendPayload(["type": "response.create"])
                 requestedResponse = true
             }
-            if let done = lastTranscriptAt, Date().timeIntervalSince(done) > 1.2 { break }
-            try await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(20))
         }
-        close()
-        let result = transcripts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = (transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if result.isEmpty {
             let diag = eventCounts.sorted { $0.key < $1.key }
                 .map { "\($0.key)×\($0.value)" }

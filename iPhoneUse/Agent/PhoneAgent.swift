@@ -11,6 +11,15 @@ import AudioToolbox
 import Foundation
 import UIKit
 
+private extension VoiceNavigation {
+    var toolName: String {
+        switch self {
+        case .home: return "home"
+        case .open: return "open_app"
+        }
+    }
+}
+
 private enum AgentDecisionRace {
     case decision(Decide.Decision)
     case failure(Error)
@@ -66,7 +75,18 @@ final class PhoneAgent: ObservableObject {
     /// The epoch lets the loop cancel a model request that is already in flight and restart it
     /// with the new instruction, without losing a steer that arrived just after a reply.
     private(set) var queuedSteers: [(text: String, epoch: Int)] = []
-    private(set) var steerEpoch = 0
+    private(set) var steerEpoch = 0 {
+        didSet {
+            decisionWake?.finish()
+            transcriptWake?.finish()
+        }
+    }
+    private var decisionWake: AsyncStream<Void>.Continuation?
+    private var transcriptWake: AsyncStream<Void>.Continuation?
+    private var warmInventory: Task<[String: String]?, Never>?
+    private var inventoryExpiry = Date.distantPast
+    @Published private(set) var voiceTiming: String?
+    private var voiceClock: (id: String, onset: TimeInterval?, firstText: TimeInterval?)?
     private(set) var speech = SpeechBuffer()
     private var initialSpeech: (id: String, entry: UUID)?
     private var attemptedSpeech: String?
@@ -94,7 +114,7 @@ final class PhoneAgent: ObservableObject {
 
     /// `continuing`: append to that earlier chat instead of starting one (a live voice call keeps
     /// all its tasks in one chat). The model still starts fresh each run.
-    func run(prompt: String, continuing id: RunRecord.ID? = nil, speechID: String? = nil) {
+    func run(prompt: String, continuing id: RunRecord.ID? = nil, speechID: String? = nil, voice: Bool = false) {
         guard !isRunning else { return }
         isRunning = true
         queuedSteers = []
@@ -130,7 +150,8 @@ final class PhoneAgent: ObservableObject {
                     outcome = "error: not connected: \(message)"
                 } else if let config = settings.config {
                     DeviceSession.shared.startHeartbeat()
-                    outcome = await loop(prompt: speechID == nil ? prompt : nil, config: config) // nonisolated: runs off the main actor
+                    let voiceRun = isStandby && (voice || speechID != nil) && settings.earlyVoiceActions
+                    outcome = await loop(prompt: speechID == nil ? prompt : nil, config: config, voice: voiceRun)
                     DeviceSession.shared.stopHeartbeat()
                 } else {
                     outcome = "error: invalid settings"
@@ -144,6 +165,7 @@ final class PhoneAgent: ObservableObject {
             saveLiveRun(outcome: outcome)
             liveRun = nil
             initialSpeech = nil
+            voiceClock = nil
             attemptedSpeech = nil
             openedForSpeech = nil
             speech.discard()
@@ -207,6 +229,8 @@ final class PhoneAgent: ObservableObject {
                     try await Task.detached(priority: .userInitiated) {
                         try DeviceSession.shared.agentHome()
                     }.value
+                    guard !Task.isCancelled else { return }
+                    self.prepareInventory()
                     AgentTrace.log("standby: home done; waiting for voice")
                 } catch {
                     self.standbyNotice = "回到主屏幕失败：\(error.localizedDescription)"
@@ -225,11 +249,43 @@ final class PhoneAgent: ObservableObject {
         isStandby = false
         isStandbyStarting = false
         standbyNotice = nil
+        warmInventory?.cancel()
+        warmInventory = nil
+        voiceClock = nil
         standbyStartTask?.cancel()
         standbyStartTask = nil
         if isRunning { stop() }
         stopKeepAlive()
         appLog.info("standby: left")
+    }
+
+    /// Read once as standby becomes ready, in parallel with listening. Only the
+    /// local display names and bundle IDs are cached, never a screen or audio.
+    private func prepareInventory() {
+        guard isStandby, inventoryExpiry <= Date() || warmInventory == nil else { return }
+        inventoryExpiry = Date().addingTimeInterval(90)
+        warmInventory = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return nil }
+            return try? DeviceSession.shared.getAllApps()
+        }
+    }
+
+    private func standbyApps() async -> [String: String]? {
+        guard isStandby else { return nil }
+        prepareInventory()
+        return await warmInventory?.value
+    }
+
+    private func recordFirstAction(started: TimeInterval) {
+        // A final arriving during launch still belongs to this action. A new
+        // utterance whose text arrived after dispatch must not inherit its time.
+        guard let clock = voiceClock, let first = clock.firstText, first <= started else { return }
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - first) * 1000)
+        let recognition = clock.onset.map { "检测到说话至首段文字 \(Int((first - $0) * 1000)) ms · " } ?? ""
+        let timing = recognition + "首段文字至首个操作返回 \(elapsed) ms"
+        voiceTiming = timing
+        voiceClock = nil
+        AgentTrace.log("voice: \(timing)")
     }
 
     /// A speech start interrupts an old decision immediately, including while the
@@ -241,6 +297,16 @@ final class PhoneAgent: ObservableObject {
         let blocked = speech.blocking
         let ready = speech.accept(event, early: LLMSettings.shared.earlyVoiceActions && question == nil)
         let draft = speech.draft
+        if before?.text != draft?.text { transcriptWake?.finish() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let draft, draft.id == event.id, before?.id != draft.id {
+            if isStandby && !isRunning { prepareInventory() }
+            let began: TimeInterval? = event == .began(event.id) ? now : nil
+            voiceClock = (draft.id, began, nil)
+        }
+        if let draft, !draft.text.isEmpty, voiceClock?.id == draft.id, voiceClock?.firstText == nil {
+            voiceClock?.firstText = now
+        }
         let revised = before.map { draft?.text.hasPrefix($0.text) == false } ?? false
         let corrected = draft.map { VoiceNavigation.isCorrection($0.text) } == true
             && before.map { VoiceNavigation.isCorrection($0.text) } != true
@@ -255,6 +321,9 @@ final class PhoneAgent: ObservableObject {
                     return
                 }
                 continue
+            }
+            if item.early, item.text.isEmpty, voiceClock?.firstText == nil {
+                voiceClock = (item.id, voiceClock?.id == item.id ? voiceClock?.onset : nil, now)
             }
             if isStandby && isStandbyExitCommand(text) {
                 leaveStandby()
@@ -313,7 +382,7 @@ final class PhoneAgent: ObservableObject {
             steer(trimmed)
         } else {
             AgentTrace.log("voice: starting task")
-            run(prompt: trimmed)
+            run(prompt: trimmed, voice: true)
         }
     }
 
@@ -621,29 +690,26 @@ final class PhoneAgent: ObservableObject {
     }
 
     /// Returns the outcome line for the history.
-    nonisolated private func loop(prompt: String?, config: LLMConfig) async -> String {
+    nonisolated private func loop(prompt: String?, config: LLMConfig, voice: Bool) async -> String {
         let device = DeviceSession.shared
         if let prompt { await say("task: \(prompt)", as: .user, text: prompt) }
 
         let apps: [String: String]
         do {
-            apps = try device.getAllApps()
+            if let cached = await standbyApps(), !cached.isEmpty {
+                apps = cached
+            } else {
+                apps = try device.getAllApps()
+            }
         } catch {
             return "error: no tunnel: \(error.localizedDescription)"
         }
         var messages: [[String: Any]] = []
         var navigation: VoiceNavigation?
-        // AppService can launch before LiveScreen has its first frame (up to 1 s).
-        if prompt == nil, !Spend.exceeded, await speech.blocking {
-            navigation = await navigateWhileListening(device, apps: apps, config: config, directOnly: true)
-        }
-        if Task.isCancelled { return "stopped" }
-        do {
-            try LiveScreen.shared.start(device)
-        } catch {
-            await say("no live screen, using screenshots: \(error.localizedDescription)")
-        }
-        defer { LiveScreen.shared.stop() }
+        var pendingFrame: (tool: String, time: Date)?
+        var triedFinalNavigation = false
+        var streamRequested = false
+        defer { if streamRequested { LiveScreen.shared.stop() } }
 
         var step = 0
         while step < config.maxSteps {
@@ -654,26 +720,61 @@ final class PhoneAgent: ObservableObject {
 
             // Navigation and normal decisions share this one serial device/model loop.
             // Never run a regular tool against an unfinished instruction.
-            if await speech.blocking {
-                if let action = await navigateWhileListening(device, apps: apps, config: config) {
-                    navigation = action
-                }
-                continue
-            }
             let turn = await MainActor.run {
                 (notes: self.queuedSteers.map(\.text), epoch: self.steerEpoch,
-                 task: prompt ?? self.liveRun?.prompt ?? "", blocked: self.speech.blocking)
+                 task: prompt ?? self.liveRun?.prompt ?? "", blocked: self.speech.blocking,
+                 draft: self.speech.draft, early: LLMSettings.shared.earlyVoiceActions)
             }
-            if turn.blocked { continue }
+            if turn.blocked {
+                if let item = turn.draft, turn.early,
+                   let result = await navigateWhileListening(item, epoch: turn.epoch, device: device,
+                                                             apps: apps, config: config, streamRequested: &streamRequested) {
+                    navigation = result.action
+                    pendingFrame = (result.action.toolName, result.time)
+                }
+                // For a compound request, overlap first-frame setup with the
+                // rest of the sentence. Pure app switches need no screen at all.
+                if !streamRequested, let item = turn.draft, let navigation,
+                   !navigation.completesCommand(item.text, apps: apps),
+                   !VoiceNavigation.isCorrection(item.text), await steerEpoch == turn.epoch {
+                    await startScreenIfNeeded(device, requested: &streamRequested)
+                }
+                // Wake on a changed stable transcript, a final/failed event, or cancellation.
+                await waitForTranscript(epoch: turn.epoch, text: turn.draft?.text)
+                continue
+            }
+
+            // A short command can be finalized before any usable delta or while
+            // the app inventory is loading. It should still take the local path.
+            if voice, step == 0, turn.notes.isEmpty, !triedFinalNavigation {
+                triedFinalNavigation = true
+                if navigation == nil, let action = VoiceNavigation.direct(turn.task, apps: apps),
+                   await steerEpoch == turn.epoch, !Task.isCancelled,
+                   let time = await dispatchNavigation(action, device: device, partial: false, epoch: turn.epoch) {
+                    navigation = action
+                    pendingFrame = (action.toolName, time)
+                }
+                if let navigation, navigation.completesCommand(turn.task, apps: apps),
+                   await steerEpoch == turn.epoch, !Task.isCancelled {
+                    return "done: 已执行\(navigation.label)指令。"
+                }
+            }
+            guard !Task.isCancelled, await steerEpoch == turn.epoch else { continue }
+            await startScreenIfNeeded(device, requested: &streamRequested)
+            if let pendingFrame {
+                await waitForFreshFrame(tool: pendingFrame.tool, after: pendingFrame.time, epoch: turn.epoch)
+            }
+            guard !Task.isCancelled, await steerEpoch == turn.epoch else { continue }
             let t0 = Date()
             let raw: Data
             do {
-                raw = try await Self.captureScreenshot(device)
+                raw = try await Self.captureScreenshot(device, after: pendingFrame?.time)
             } catch {
                 return "error: screenshot failed: \(error.localizedDescription)"
             }
             let tShot = Date().timeIntervalSince(t0)
             guard !Task.isCancelled, await steerEpoch == turn.epoch else { continue }
+            pendingFrame = nil
             if messages.isEmpty { messages = Decide.firstMessages(task: turn.task, config: config) }
             var draft = messages
             if let navigation {
@@ -726,7 +827,10 @@ final class PhoneAgent: ObservableObject {
                 await settle(milliseconds: Int(seconds * 1000), epoch: turn.epoch)
             } else if name != "done" && name != "ask_user_question" {
                 do {
+                    let started = ProcessInfo.processInfo.systemUptime
                     try await Self.perform(name, args, imageSize: image.size, apps: apps, device: device)
+                    if name != "type" { pendingFrame = (name, Date()) }
+                    await recordFirstAction(started: started)
                 } catch {
                     result = "error: \(error.localizedDescription)"
                 }
@@ -770,10 +874,49 @@ final class PhoneAgent: ObservableObject {
             }
             if result.hasPrefix("error:") { await say(result) }
             messages.append(["role": "tool", "tool_call_id": callID, "content": result])
-            let settleMs = duplicate || name == "wait" ? 150 : (name == "open_app" ? 2000 : 1000)
-            await settle(milliseconds: settleMs, epoch: turn.epoch)
+            // Keyboard staging is local and may not repaint until the next poll.
+            if name == "type" { await settle(milliseconds: 150, epoch: turn.epoch) }
         }
         return "gave up after \(config.maxSteps) steps"
+    }
+
+    nonisolated private func startScreenIfNeeded(_ device: DeviceSession, requested: inout Bool) async {
+        guard !requested, !Task.isCancelled else { return }
+        requested = true
+        do {
+            try LiveScreen.shared.start(device)
+        } catch {
+            await say("no live screen, using screenshots: \(error.localizedDescription)")
+        }
+    }
+
+    /// Wait for a post-action frame and a short quiet interval, bounded for
+    /// continuously animated screens. Never reuse the pre-action JPEG on timeout.
+    nonisolated private func waitForFreshFrame(tool: String, after time: Date, epoch: Int) async {
+        let opening = tool == "open_app" || tool == "home"
+        let minimum: TimeInterval = opening ? 0.28 : (tool == "swipe" ? 0.20 : 0.12)
+        let limit: TimeInterval = opening ? 1.05 : 0.66
+        var previous: (date: Date, pixels: [UInt8])?
+        while !Task.isCancelled, await steerEpoch == epoch {
+            let elapsed = Date().timeIntervalSince(time)
+            if elapsed >= limit || elapsed < 0 { break }
+            if elapsed >= minimum, let sample = LiveScreen.shared.sample(after: time) {
+                // A static app may emit only one frame after the touch.
+                if Date().timeIntervalSince(sample.date) >= 0.14 { break }
+                if let old = previous {
+                    if sample.date.timeIntervalSince(old.date) >= 0.075 {
+                        let changed = zip(old.pixels, sample.pixels).filter { abs(Int($0) - Int($1)) > 12 }.count
+                        if changed <= 3 { break }
+                        previous = sample
+                    }
+                } else {
+                    previous = sample
+                }
+            } else if elapsed > minimum + 0.18, previous == nil {
+                break // stream unavailable, use a fresh CoreDevice screenshot
+            }
+            try? await Task.sleep(for: .milliseconds(30))
+        }
     }
 
     private func settle(milliseconds: Int, epoch: Int) async {
@@ -789,27 +932,44 @@ final class PhoneAgent: ObservableObject {
         return true
     }
 
-    /// At most one speculative model request and one launch per utterance. Wait
-    /// briefly for corrections, without resetting a debounce on each new syllable.
+    /// The guards and waiter installation happen on the same actor as the
+    /// callbacks. This also catches events that arrived during device I/O.
+    private func waitForTranscript(epoch: Int, text: String?) async {
+        guard !Task.isCancelled, epoch == steerEpoch, speech.blocking, speech.draft?.text == text else { return }
+        let (stream, signal) = AsyncStream<Void>.makeStream()
+        transcriptWake = signal
+        defer { transcriptWake = nil }
+        for await _ in stream {}
+    }
+
+    private func waitForSteer(epoch: Int) async -> AgentDecisionRace {
+        guard epoch == steerEpoch else { return .steered }
+        let (stream, signal) = AsyncStream<Void>.makeStream()
+        decisionWake = signal
+        defer { decisionWake = nil }
+        for await _ in stream {}
+        return Task.isCancelled ? .cancelled : .steered
+    }
+
+    /// At most one speculative model request and one launch per utterance.
     nonisolated private func navigateWhileListening(
-        _ device: DeviceSession, apps: [String: String], config: LLMConfig, directOnly: Bool = false
-    ) async -> VoiceNavigation? {
-        try? await Task.sleep(for: .milliseconds(80))
-        let state = await MainActor.run {
-            (item: self.speech.draft, epoch: self.steerEpoch, attempted: self.attemptedSpeech,
-             opened: self.openedForSpeech, enabled: LLMSettings.shared.earlyVoiceActions)
-        }
-        guard !Task.isCancelled, state.enabled, let item = state.item, state.opened != item.id,
-              VoiceNavigation.canStart(item.text) else { return nil }
+        _ item: SpeechBuffer.Item, epoch: Int, device: DeviceSession, apps: [String: String],
+        config: LLMConfig, streamRequested: inout Bool
+    ) async -> (action: VoiceNavigation, time: Date)? {
+        guard !Task.isCancelled, VoiceNavigation.canStart(item.text),
+              await openedForSpeech != item.id else { return nil }
 
         let action: VoiceNavigation
         if let direct = VoiceNavigation.direct(item.text, apps: apps) {
+            guard await speech.draft?.text == item.text else { return nil }
             action = direct
         } else {
-            guard !directOnly, state.attempted != item.id, VoiceNavigation.mentionsApp(item.text, apps: apps),
-                  await reserveSuggestion(item.id, epoch: state.epoch),
+            guard VoiceNavigation.mentionsApp(item.text, apps: apps),
+                  await reserveSuggestion(item.id, epoch: epoch) else { return nil }
+            await startScreenIfNeeded(device, requested: &streamRequested)
+            guard !Task.isCancelled, await steerEpoch == epoch,
                   let raw = try? await Self.captureScreenshot(device),
-                  !Task.isCancelled, await steerEpoch == state.epoch else { return nil }
+                  !Task.isCancelled, await steerEpoch == epoch else { return nil }
             let instruction = """
             The owner is still speaking. Only open an app explicitly requested by name in this
             unfinished instruction. Copy its exact spoken name. If it is ambiguous, negated,
@@ -820,26 +980,37 @@ final class PhoneAgent: ObservableObject {
             var draft = Decide.firstMessages(task: instruction, config: config)
             let result = await decideWhileListening(
                 task: instruction, messages: &draft, screenshot: raw, step: 1,
-                config: config, ownerNotes: [], epoch: state.epoch, navigationOnly: true
+                config: config, ownerNotes: [], epoch: epoch, navigationOnly: true
             )
-            guard case .decision(let decision) = result,
-                  let suggestion = VoiceNavigation.suggested(decision.reply, text: item.text, apps: apps)
+            guard case .decision(let decision) = result, let current = await speech.draft,
+                  current.id == item.id,
+                  let suggestion = VoiceNavigation.suggested(decision.reply, text: item.text, apps: apps),
+                  VoiceNavigation.suggested(decision.reply, text: current.text, apps: apps) == suggestion
             else { return nil }
             action = suggestion
         }
 
-        guard await reserveNavigation(item, epoch: state.epoch), !Task.isCancelled else { return nil }
+        guard await reserveNavigation(item, epoch: epoch),
+              let time = await dispatchNavigation(action, device: device, partial: true, epoch: epoch) else { return nil }
+        return (action, time)
+    }
+
+    nonisolated private func dispatchNavigation(
+        _ action: VoiceNavigation, device: DeviceSession, partial: Bool, epoch: Int
+    ) async -> Date? {
+        guard !Task.isCancelled, await steerEpoch == epoch else { return nil }
         do {
+            let started = ProcessInfo.processInfo.systemUptime
             switch action {
             case .home: try device.agentHome()
             case .open(let bundle, _): try device.agentLaunch(bundleID: bundle)
             }
-            AgentTrace.log("voice: navigation dispatched before final")
-            await say("边说边做 · \(action.label)")
-            return action
+            let time = Date()
+            await recordFirstAction(started: started)
+            await say((partial ? "边说边做 · " : "语音 · ") + action.label)
+            return time
         } catch {
-            // An unsuccessful optimization must not lose the final instruction.
-            AgentTrace.log("voice: early navigation failed, waiting for final")
+            AgentTrace.log("voice: local navigation failed, falling back to full decision")
             return nil
         }
     }
@@ -881,16 +1052,7 @@ final class PhoneAgent: ObservableObject {
 
         let first: AgentDecisionRace = await withTaskGroup(of: AgentDecisionRace.self) { group in
             group.addTask { await work.value }
-            group.addTask { [weak self] in
-                while !Task.isCancelled {
-                    if Task.isCancelled { return .cancelled }
-                    let current = await MainActor.run { [weak self] in self?.steerEpoch ?? epoch }
-                    if Task.isCancelled { return .cancelled }
-                    if current != epoch { return .steered }
-                    try? await Task.sleep(for: .milliseconds(45))
-                }
-                return .cancelled
-            }
+            group.addTask { await self.waitForSteer(epoch: epoch) }
             let first = await group.next() ?? .cancelled
             work.cancel()
             group.cancelAll()
@@ -907,12 +1069,12 @@ final class PhoneAgent: ObservableObject {
     /// A stale LiveScreen frame is only a fallback for that step: if the web socket/stream has
     /// stalled, stop it and start it again so subsequent steps get live frames instead of
     /// poisoning the tunnel with repeated display-screenshot requests.
-    nonisolated private static func captureScreenshot(_ device: DeviceSession) async throws -> Data {
+    nonisolated private static func captureScreenshot(_ device: DeviceSession, after: Date? = nil) async throws -> Data {
         var lastError: Error?
         for attempt in 0..<3 {
             let wasStale = LiveScreen.shared.hasStaleFrame(maxAge: 3.0)
             do {
-                let data = try device.agentScreenshot()
+                let data = try device.agentScreenshot(after: after)
                 if wasStale {
                     LiveScreen.shared.stop()
                     do { try LiveScreen.shared.start(device) } catch {

@@ -414,8 +414,8 @@ extension DeviceSession {
     }
 
     /// The live stream's latest frame (JPEG) when it runs, else a CoreDevice PNG (~0.9 s; the device refuses JPEG).
-    func agentScreenshot() throws -> Data {
-        if let frame = LiveScreen.shared.jpeg(maxAge: 3.0) { return frame }
+    func agentScreenshot(after: Date? = nil) throws -> Data {
+        if let frame = LiveScreen.shared.jpeg(maxAge: 3.0, after: after) { return frame }
         return try IdeviceBridge.withTunnelHandles(for: self) { adapter, handshake in
             var bytes: UnsafeMutablePointer<UInt8>?
             var length = UInt(0)
