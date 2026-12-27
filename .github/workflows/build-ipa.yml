@@ -2,6 +2,14 @@ name: Build SkyPilot IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      build_host:
+        description: macOS build host (both target arm64 iOS)
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
   push:
     branches: [main]
     paths:
@@ -12,7 +20,8 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-26
+    # A workflow push may select the other standard queue without changing the iOS target.
+    runs-on: ${{ inputs.build_host || (contains(github.event.head_commit.message, '[intel]') && 'macos-26-intel') || 'macos-26' }}
     timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
