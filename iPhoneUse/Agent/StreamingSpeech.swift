@@ -126,80 +126,81 @@ enum VoiceNavigation: Equatable {
         "com.tencent.mqq": ["qq"],
     ]
 
-    private static let prefixes = ["请", "麻烦", "你", "帮我", "给我", "先", "please", "canyou", "couldyou"]
-    private static let indirectPrefixes = ["我想要", "我想", "我要", "我需要", "帮忙", "现在", "可否", "能帮我", "想要",
-                                           "iwantto", "idliketo", "wouldyou", "ineedto"]
+    private static let prefixes = ["请", "麻烦", "你", "帮我", "给我", "先", "我想要", "我想", "我要", "我需要", "帮忙",
+                                   "现在", "可否", "可以帮我", "能帮我", "想要", "please", "canyou", "couldyou",
+                                   "iwantto", "idliketo", "wouldyou", "ineedto"]
+    private static let homes = ["回到主屏幕", "返回主屏幕", "回主屏幕", "回到桌面", "返回桌面", "回桌面",
+                                "回到主屏", "返回主屏", "回主屏", "gohome", "gotohomescreen"]
     private static let launchVerbs = ["打开一下", "打开", "进入", "启动", "切换到", "切到", "转到", "前往", "去", "到",
                                       "open", "launch", "goto", "switchto"]
     private static let contextVerbs = ["在", "使用", "用", "通过", "use"]
     private static let continuations = ["然后", "接着", "再", "帮我", "搜", "看", "查", "找", "并", "给",
                                         "新建", "写", "发", "记录", "输入", "添加", "播放", "and", "then", "to", "search", "find"]
+    private static let endings: Set<Substring> = ["", "一下", "一下吧", "吧", "谢谢", "一下谢谢", "please"]
 
     static func canStart(_ text: String) -> Bool {
         let s = compact(text)
         guard s.count >= 3, !isCorrection(text) else { return false }
         return s.count >= 5 || launchVerbs.contains(where: s.hasPrefix) || contextVerbs.contains(where: s.hasPrefix)
-            || ["回到", "返回", "回主"].contains(where: s.hasPrefix)
+            || homes.contains(where: s.hasPrefix)
     }
 
     static func isCorrection(_ text: String) -> Bool {
         let s = compact(text)
-        return text.contains("?") || text.contains("？")
+        return text.contains(where: "？?「」『』“”‘’《》\"".contains)
+            || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("'")
+            || text.lowercased().split(whereSeparator: { !$0.isLetter }).contains("if")
             || ["不", "别", "等一下", "取消", "算了", "停", "等等", "改成", "换成", "改为", "换个", "假如", "如果", "怎么",
-                "如何", "等我", "之前", "暂缓", "先等", "提到", "说过", "教我", "dont", "donot", "never",
+                "如何", "等我", "之前", "暂缓", "先等", "提到", "说过", "教我", "要是", "的话", "假设", "dont", "donot", "never",
                 "instead", "stop", "cancel", "actually", "wait", "howto", "before"].contains(where: s.contains)
     }
 
     /// Accept only a leading request, not an incidental app name elsewhere
     /// in a sentence. A bare preposition ("在微信里") still needs an action.
-    static func direct(_ text: String, apps: [String: String]) -> Self? {
-        parse(text, apps: apps, standalone: false)
+    static func direct(_ text: String, apps: [String: String], final: Bool = false) -> Self? {
+        parse(text, apps: apps, standalone: false, final: final)
     }
 
     /// The full sentence needs no further work only for a standalone command.
     /// Always check the final text again, even after a successful early launch.
     func completesCommand(_ text: String, apps: [String: String]) -> Bool {
-        Self.parse(text, apps: apps, standalone: true) == self
+        Self.parse(text, apps: apps, standalone: true, final: true) == self
     }
 
-    private static func parse(_ text: String, apps: [String: String], standalone: Bool, indirect: Bool = false) -> Self? {
+    private static func parse(_ text: String, apps: [String: String], standalone: Bool, final: Bool) -> Self? {
         guard !isCorrection(text) else { return nil }
         var s = compact(text)[...]
-        let leads = indirect ? prefixes + indirectPrefixes : prefixes
-        while let prefix = leads.first(where: s.hasPrefix) { s = s.dropFirst(prefix.count) }
-        let homes = ["回到主屏幕", "返回主屏幕", "回主屏幕", "回到桌面", "返回桌面", "gohome", "gotohomescreen"]
+        while let prefix = prefixes.first(where: s.hasPrefix) { s = s.dropFirst(prefix.count) }
         if let home = homes.first(where: s.hasPrefix) {
             let rest = s.dropFirst(home.count)
-            return rest.isEmpty || (!standalone && followsTarget(rest)) ? .home : nil
+            return endings.contains(rest) || (!standalone && followsTarget(rest)) ? .home : nil
+        }
+        if s.hasPrefix("把") {
+            return resolve(String(s.dropFirst()), apps: apps, final: final) { rest in
+                guard let verb = ["打开", "启动"].first(where: rest.hasPrefix) else { return false }
+                let tail = rest.dropFirst(verb.count)
+                return endings.contains(tail) || (!standalone && followsTarget(tail))
+            }
         }
         let launch = launchVerbs.first(where: s.hasPrefix)
         guard let verb = launch ?? contextVerbs.first(where: s.hasPrefix), !standalone || launch != nil else { return nil }
         let target = String(s.dropFirst(verb.count))
-        return resolve(target, apps: apps) { rest in
-            rest.isEmpty ? launch != nil : !standalone && followsTarget(rest)
+        return resolve(target, apps: apps, final: final) { rest in
+            if launch != nil && (endings.contains(rest) || rest == "app" || rest == "应用") { return true }
+            return !standalone && followsTarget(rest)
         }
     }
 
     private static func followsTarget(_ rest: Substring) -> Bool {
         let location = ["里面", "里", "上", "中"].first(where: rest.hasPrefix)
         let action = rest.dropFirst(location?.count ?? 0)
-        if ["看到了", "看到过", "给我发过", "搜过", "发过", "找过"].contains(where: action.hasPrefix) { return false }
+        if ["看", "看到", "搜", "搜到", "搜索", "查", "查到", "找", "找到", "新建", "记录", "写", "输入",
+            "添加", "播放", "发", "发送"].contains(where: { verb in
+                guard action.hasPrefix(verb), let tense = action.dropFirst(verb.count).first else { return false }
+                return tense == "了" || tense == "过"
+            }) { return false }
+        if action.hasPrefix("给"), ["发过", "发了", "发送过", "发送了"].contains(where: action.contains) { return false }
         return continuations.contains(where: action.hasPrefix)
-    }
-
-    /// A model may suggest an app only if the owner named it as a destination.
-    /// Never treat "搜索微信" as a request to launch WeChat or "微信读书" as "微信".
-    static func suggested(_ reply: [String: Any], text: String, apps: [String: String]) -> Self? {
-        guard !isCorrection(text),
-              let calls = reply["tool_calls"] as? [[String: Any]], calls.count == 1,
-              let function = calls.first?["function"] as? [String: Any],
-              function["name"] as? String == "open_app",
-              let json = function["arguments"] as? String,
-              let args = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
-              let name = args["name"] as? String, compact(text).contains(compact(name)),
-              let destination = parse(text, apps: apps, standalone: false, indirect: true),
-              destination.matches("open_app", args: ["name": name]) else { return nil }
-        return destination
     }
 
     func matches(_ tool: String, args: [String: Any]) -> Bool {
@@ -212,19 +213,16 @@ enum VoiceNavigation: Equatable {
         }
     }
 
-    static func mentionsApp(_ text: String, apps: [String: String]) -> Bool {
-        if case .open = parse(text, apps: apps, standalone: false, indirect: true) { return true }
-        return false
-    }
-
-    private static func resolve(_ target: String, apps: [String: String], accepts: (Substring) -> Bool) -> Self? {
+    private static func resolve(_ target: String, apps: [String: String], final: Bool, accepts: (Substring) -> Bool) -> Self? {
         guard target.count >= 2 else { return nil }
         var match: Self?
         var longerNames = Set<String>()
         for (bundle, name) in apps {
             let app = Self.open(bundle: bundle, name: name)
             for key in [compact(name)] + (aliases[bundle] ?? []) where key.count >= 2 && key != "unknown" {
-                if key != target, key.hasPrefix(target) { longerNames.insert(bundle) }
+                // “打开微信” could still become “打开微信读书”. Once the sentence ends,
+                // a unique exact name is sufficient even if a longer app is installed.
+                if !final, key != target, key.hasPrefix(target) { longerNames.insert(bundle) }
                 guard target.hasPrefix(key), accepts(target.dropFirst(key.count)) else { continue }
                 if let match, match != app { return nil }
                 match = app

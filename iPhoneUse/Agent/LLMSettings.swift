@@ -158,6 +158,11 @@ final class LLMSettings: ObservableObject {
     ]
     static let voiceLanguages = ["zh", "en", "fr", "es", "de", "it", "pt", "nl", "ja", "ko", "hi", "ar", "ru"]
     /// Languages accepted by the Qwen-Audio-Realtime `input_audio_transcription.language` field.
+    nonisolated static let omniModel = "qwen3.5-omni-flash-realtime"
+    var canStreamScreen: Bool {
+        resolvedVoiceProvider == .qwenRealtime && voiceModel == Self.omniModel
+            && earlyVoiceActions && backgroundListeningEnabled && shareVoiceScreen
+    }
     static let qwenRealtimeLanguages: Set<String> = [
         "zh", "en", "ja", "ko", "vi", "th", "id", "ar", "fr", "de", "es", "pt", "ru", "it",
     ]
@@ -219,7 +224,14 @@ final class LLMSettings: ObservableObject {
             voiceModel = Self.defaultVoiceModel(for: resolvedVoiceProvider)
         }
     }
-    @Published var voiceModel: String { didSet { defaults.set(voiceModel, forKey: "voiceModel") } }
+    @Published var voiceModel: String {
+        didSet {
+            defaults.set(voiceModel, forKey: "voiceModel")
+            if oldValue != voiceModel { shareVoiceScreen = false }
+        }
+    }
+    // Explicit opt-in each app launch. Never share with a custom transcription host.
+    @Published var shareVoiceScreen = false
     /// ISO-639-1 code; empty means auto-detect.
     @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
     /// Keeps the mic listening while an agent task runs, including in the background.
@@ -337,6 +349,7 @@ final class LLMSettings: ObservableObject {
         case .qwenRealtime: return [
             "qwen-audio-3.1-realtime-flash",
             "qwen-audio-3.1-realtime-plus",
+            omniModel,
             "qwen-audio-3.0-realtime-flash",
             "qwen-audio-3.0-realtime-plus",
         ]
@@ -479,8 +492,10 @@ enum Spend {
     static var total: Double { UserDefaults.standard.double(forKey: totalKey) }
     static var exceeded: Bool { limit > 0 && total >= limit }
     static var reachedMessage: String { String(format: "已达到 $%.0f 的费用上限。请在设置里提高上限或重置已用金额。", limit) }
-    // ponytail: read-modify-write without a lock; the agent and a call rarely add at the same instant.
-    static func add(_ usd: Double) { if usd > 0 { UserDefaults.standard.set(total + usd, forKey: totalKey) } }
+    private static let lock = NSLock()
+    static func add(_ usd: Double) {
+        if usd > 0 { lock.withLock { UserDefaults.standard.set(total + usd, forKey: totalKey) } }
+    }
 }
 
 /// Generic-password items, this device only.

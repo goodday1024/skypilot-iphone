@@ -60,15 +60,8 @@ struct StreamingSpeechTests {
         precondition(VoiceNavigation.direct("打开微信", apps: ["a":"微信", "b":"微信读书"]) == nil)
         precondition(VoiceNavigation.direct("打开微信", apps: ["a":"微信", "b":"微信"]) == nil)
 
-        func reply(_ name: String, _ app: String) -> [String: Any] {
-            ["tool_calls": [["function": ["name": name, "arguments": "{\"name\":\"\(app)\"}"]]]]
-        }
-        let text = "帮我在微信里找"
-        precondition(VoiceNavigation.suggested(reply("open_app", "微信"), text: text, apps: apps) == chat)
-        precondition(VoiceNavigation.suggested(reply("open_app", "设置"), text: text, apps: apps) == nil)
-        precondition(VoiceNavigation.suggested(reply("open_app", "微信"), text: "先别打开微信", apps: apps) == nil)
         for tool in ["tap", "long_press", "swipe", "type", "paste", "ask_user_question", "done", "wait"] {
-            precondition(VoiceNavigation.suggested(reply(tool, "微信"), text: text, apps: apps) == nil, tool)
+            precondition(!chat.matches(tool, args: ["name": "微信"]), tool)
         }
         let localized = [
             "com.tencent.xin": "微信", "com.apple.Preferences": "Settings",
@@ -81,6 +74,9 @@ struct StreamingSpeechTests {
         let requests: [(String, VoiceNavigation)] = [
             ("帮我在微信里找小李", wechat), ("用微信给", wechat), ("请你先帮我用微信发消息", wechat),
             ("去备忘录帮我写一段话", notes), ("帮我打开一下淘宝搜索", taobao), ("帮我到设置里看看", settings),
+            ("我想在微信看看小李的消息", wechat), ("我要去备忘录写日记", notes), ("帮我在微信里找到小李", wechat),
+            ("现在帮我把微信打开然后搜索", wechat), ("能帮我打开设置看看", settings),
+            ("可以帮我在微信里查一下", wechat), ("I want to open WeChat and find Alice", wechat),
             ("Please open WeChat and find Alice", wechat), ("Switch to Notes then search", notes),
             ("回到主屏幕，然后再打开微信", .home),
         ]
@@ -89,10 +85,16 @@ struct StreamingSpeechTests {
             precondition(VoiceNavigation.direct(request, apps: localized) == destination, request)
             precondition(!destination.completesCommand(request, apps: localized), request)
         }
-        for request in ["打开微信", "麻烦你帮我打开一下微信。", "please open WeChat", "切换到微信", "Go to WeChat"] {
+        for request in ["打开微信", "麻烦你帮我打开一下微信。", "please open WeChat", "切换到微信", "Go to WeChat",
+                        "我想打开微信", "请帮忙打开微信一下", "把微信打开", "现在帮我把微信打开一下吧",
+                        "帮我打开微信，谢谢", "麻烦打开微信吧", "打开微信 App", "I'd like to open WeChat", "Would you launch WeChat please"] {
+            precondition(VoiceNavigation.direct(request, apps: localized) == wechat, request)
+            precondition(VoiceNavigation.direct(request, apps: localized, final: true) == wechat, request)
             precondition(wechat.completesCommand(request, apps: localized), request)
             precondition(!notes.completesCommand(request, apps: localized), request)
         }
+        precondition(VoiceNavigation.direct("我想打开设置", apps: localized) == settings)
+        precondition(VoiceNavigation.direct("回桌面", apps: localized) == .home)
         precondition(VoiceNavigation.home.completesCommand("回到主屏幕。", apps: localized))
         precondition(wechat.matches("open_app", args: ["name": "WeChat"]))
         precondition(!wechat.completesCommand("打开微信然后", apps: localized))
@@ -100,20 +102,26 @@ struct StreamingSpeechTests {
         for request in ["在微信里", "帮我搜索微信", "帮我在淘宝搜索微信", "先别用微信给他发", "打开微信，换成设置",
                         "如果打开微信", "帮我打开微信读书", "怎么打开微信", "打开微信之前", "她说过打开微信", "帮我输入打开微信",
                         "刚才他打开微信", "帮我记一句话，打开微信", "在微信里看到了消息", "在微信里给我发过文件",
-                        "I don't want to open WeChat", "mention WeChat", "open WeChat?"] {
+                        "用微信给小李发了消息", "在微信里找过小李", "在微信里找到了小李", "在微信搜索过", "你打开微信了吗",
+                        "我想把微信", "请把微信关掉", "我要是打开微信", "我想打开微信的话", "我想打开微信然后取消",
+                        "“打开微信”", "「打开微信」", "我想说打开微信", "请你把微信打开之前先等一下",
+                        "I don't want to open WeChat", "mention WeChat", "open WeChat?", "\"open WeChat\"",
+                        "open WeChat and search if possible", "I want to open WeChat then stop"] {
             precondition(VoiceNavigation.direct(request, apps: localized) != wechat, request)
+            precondition(VoiceNavigation.direct(request, apps: localized, final: true) != wechat, request)
             precondition(!wechat.completesCommand(request, apps: localized), request)
-            precondition(VoiceNavigation.suggested(reply("open_app", "微信"), text: request, apps: localized) == nil, request)
-            precondition(VoiceNavigation.suggested(reply("open_app", "WeChat"), text: request, apps: localized) == nil, request)
         }
         let ambiguous = ["com.tencent.xin": "WeChat", "reader": "微信读书"]
-        precondition(!chat.completesCommand("打开微信", apps: ambiguous))
+        precondition(VoiceNavigation.direct("打开微信", apps: ambiguous) == nil)
+        precondition(VoiceNavigation.direct("打开微信", apps: ambiguous, final: true) == chat)
+        precondition(chat.completesCommand("打开微信", apps: ambiguous))
         precondition(VoiceNavigation.direct("帮我在微信里找", apps: ambiguous) == chat)
         precondition(VoiceNavigation.direct("打开微信读书", apps: ambiguous) == .open(bundle: "reader", name: "微信读书"))
         precondition(VoiceNavigation.direct("帮我在微信里找", apps: ["other": "微信", "com.tencent.xin": "WeChat"]) == nil)
         precondition(VoiceNavigation.direct("打开微信", apps: ["a": "WeChat"]) == nil)
-        precondition(VoiceNavigation.mentionsApp("我想打开设置", apps: localized))
-        precondition(VoiceNavigation.suggested(reply("open_app", "设置"), text: "我想打开设置", apps: localized) == settings)
+        let duplicate = ["com.tencent.xin": "WeChat", "other": "微信"]
+        precondition(VoiceNavigation.direct("我想打开微信", apps: duplicate, final: true) == nil)
+        precondition(!chat.completesCommand("我想打开微信", apps: duplicate))
         print("PASS StreamingSpeech")
     }
 }

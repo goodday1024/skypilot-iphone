@@ -712,7 +712,7 @@ struct VoiceSettingsView: View {
                                 Text("边说边做")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(Color.sdText)
-                                Text("听清应用名称后可以先打开，也能先回主屏幕。点按、输入和答复确认会等你说完。可能提前向对话模型发送已识别的文字和截图。")
+                                Text("听清应用名后可直接打开或回主屏幕。说话时准备实时画面，部分指令会提前把文字和画面发给对话模型，可能产生额外费用。点按和输入等你说完。")
                                     .font(.system(size: 12))
                                     .foregroundStyle(Color.sdSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -722,6 +722,21 @@ struct VoiceSettingsView: View {
                         .disabled(!settings.backgroundListeningEnabled)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        if resolved == .qwenRealtime && settings.voiceModel == LLMSettings.omniModel {
+                            SettingsRowDivider()
+                            Toggle(isOn: $settings.shareVoiceScreen) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Omni 同步看屏").font(.system(size: 14, weight: .semibold))
+                                    Text("待命时检测到说话，会把当前屏幕和语音一起发给百炼，最多每秒一帧，画面可能包含隐私。用于定位搜索等导航控件。与对话模型并行，可能增加用量。重启后关闭。")
+                                        .font(.system(size: 12)).foregroundStyle(Color.sdSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .tint(Color.sdAccent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .disabled(!settings.earlyVoiceActions || !settings.backgroundListeningEnabled)
+                        }
                     }
 
                     SettingsRowDivider()
@@ -744,6 +759,7 @@ struct VoiceSettingsView: View {
                     if let timing = agent.voiceTiming {
                         SettingsRowDivider()
                         Text("上次语音 · " + timing)
+                            .lineSpacing(3)
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(Color.sdSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -848,6 +864,12 @@ struct VoiceSettingsView: View {
                 if settings.voiceProviderRaw != "custom" { settings.voiceModel = chosen }
             }
         }
+        .onChange(of: settings.shareVoiceScreen) { _, enabled in
+            if !enabled { OmniChannel.shared.reset() }
+        }
+        .onChange(of: settings.earlyVoiceActions) { _, enabled in
+            if !enabled { settings.shareVoiceScreen = false }
+        }
         .onChange(of: settings.backgroundListeningEnabled) { _, enabled in
             guard agent.isRunning || agent.isStandby else { return }
             if enabled {
@@ -894,6 +916,9 @@ struct VoiceSettingsView: View {
         if resolved == .qwenRealtime || (resolved == .custom && LLMSettings.isQwenRealtimeModel(settings.voiceModel)) {
             if settings.voiceConfig?.realtimeURL == nil {
                 return "请填写阿里云百炼 API Key；实时 WebSocket 端点会自动推导。"
+            }
+            if resolved == .qwenRealtime && settings.voiceModel == LLMSettings.omniModel {
+                return "Omni 自动识别语言。切换模型后重新开启待命。可选「Omni 同步看屏」，试试「点右上角的搜索图标」。"
             }
             return "使用 \(settings.voiceModel) 实时转写。回到首页开启「待命」，或在任务进行时直接说话。输入框的麦克风只用于录制草稿。"
         }

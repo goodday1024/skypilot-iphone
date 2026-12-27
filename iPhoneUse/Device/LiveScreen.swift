@@ -21,29 +21,43 @@ final class LiveScreen: @unchecked Sendable {
     private var latestAt: Date? // guarded by lock; when the last decoded frame arrived
     private var frames = 0, errors = 0, lastError: OSStatus = 0, keyframeRequests = 0 // guarded by lock
     private var reader: Thread?
+    private var generation: UInt64 = 0
+    private let lifecycle = NSRecursiveLock()
 
     /// Starts streaming; throws when the device refuses a stream (pre-iOS 27 refuses remote control).
-    func start(_ device: DeviceSession) throws {
+    func start(_ device: DeviceSession, waitForFrame: Bool = true) throws {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         stop()
         try device.agentStartStream()
         lock.withLock { frames = 0; errors = 0; keyframeRequests = 0; latestAt = nil }
-        let thread = Thread { [weak self] in self?.readLoop() }
+        let token = lock.withLock { generation }
+        let thread = Thread { [weak self] in self?.readLoop(token) }
         thread.name = "LiveScreen"
-        reader = thread
+        lock.withLock { reader = thread }
         thread.start()
-        for _ in 0..<20 where lock.withLock({ latest }) == nil { Thread.sleep(forTimeInterval: 0.05) } // first frame
+        if waitForFrame { awaitFirstFrame() }
+    }
+
+    func awaitFirstFrame() {
+        for _ in 0..<60 {
+            if Task.isCancelled || lock.withLock({ latest != nil || reader == nil }) { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
     }
 
     /// Stops streaming; returns a one-line summary for the log.
     @discardableResult
     func stop() -> String {
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
         let summary = lock.withLock {
+            generation &+= 1
             let size = latest.map { "\(CVPixelBufferGetWidth($0))x\(CVPixelBufferGetHeight($0))" } ?? "none"
             return "live: \(frames) frames, \(errors) decode errors (last \(lastError)), \(keyframeRequests) keyframe requests, last \(size)"
         }
         probe_stream_stop()
-        reader = nil
-        lock.withLock { latest = nil; latestAt = nil }
+        lock.withLock { reader = nil; latest = nil; latestAt = nil }
         return summary
     }
 
@@ -91,10 +105,16 @@ final class LiveScreen: @unchecked Sendable {
         return (at, pixels)
     }
 
-    private func readLoop() {
+    /// Strict check for reusing speech-time observations. If even one visible
+    /// detail changed, drop the proposed point/plan and use the normal path.
+    func matches(_ jpeg: Data) -> Bool {
+        self.jpeg(maxAge: 1.5) == jpeg
+    }
+
+    private func readLoop(_ token: UInt64) {
         var decoder = HEVCDecoder()
         var askedKeyframe = Date.distantPast
-        while true {
+        while lock.withLock({ token == generation }) {
             var bytes: UnsafeMutablePointer<UInt8>?
             var length = UInt(0)
             let result = probe_stream_next(1000, &bytes, &length)
@@ -102,6 +122,7 @@ final class LiveScreen: @unchecked Sendable {
             guard result == 1, let bytes else { continue }
             let frame = Data(bytes: bytes, count: Int(length))
             idevice_data_free(bytes, length)
+            guard lock.withLock({ token == generation }) else { return }
             let buffer = decoder.decode(frame)
             if decoder.needsKeyframe, Date().timeIntervalSince(askedKeyframe) > 0.5 {
                 probe_stream_keyframe()
@@ -109,10 +130,11 @@ final class LiveScreen: @unchecked Sendable {
                 lock.withLock { keyframeRequests += 1 }
             }
             lock.withLock {
+                guard generation == token else { return }
                 if let buffer { latest = buffer; latestAt = Date(); frames += 1 } else if decoder.ready { latest = nil; latestAt = nil; errors += 1; lastError = decoder.lastStatus }
             }
         }
-        lock.withLock { latest = nil; latestAt = nil }
+        lock.withLock { if generation == token { latest = nil; latestAt = nil } }
     }
 
     private static let screen = UIScreen.main.nativeBounds.size // portrait pixels

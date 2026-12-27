@@ -26,8 +26,12 @@ jobs:
           set -euo pipefail
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          xcrun swiftc -swift-version 5 iPhoneUse/Agent/StreamingSpeech.swift Tests/StreamingSpeechTests.swift -o "$RUNNER_TEMP/speech-tests"
-          "$RUNNER_TEMP/speech-tests"
+          for suite in StreamingSpeech VoiceScreen VoicePipeline OmniProposal OmniChannel; do
+            xcrun swiftc -swift-version 5 \
+              iPhoneUse/Agent/{StreamingSpeech,VoiceScreen,VoicePipeline,OmniProposal,OmniChannel}.swift \
+              "Tests/${suite}Tests.swift" -o "$RUNNER_TEMP/$suite-tests"
+            "$RUNNER_TEMP/$suite-tests"
+          done
 
       - name: Build idevice for iPhone and iPad
         run: |
@@ -62,15 +66,15 @@ jobs:
             xcrun lipo "$bundle/$binary" -verify_arch arm64
             test ! -f "$bundle/embedded.mobileprovision"
           done
-          ipa="$GITHUB_WORKSPACE/dist/SkyPilot-Realtime-Fast-unsigned.ipa"
+          ipa="$GITHUB_WORKSPACE/dist/SkyPilot-LiveVision-unsigned.ipa"
           /usr/bin/zip -qry "$ipa" Payload
           unzip -tq "$ipa"
           shasum -a 256 "$ipa"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: SkyPilot-Realtime-Fast-unsigned
-          path: dist/SkyPilot-Realtime-Fast-unsigned.ipa
+          name: SkyPilot-LiveVision-unsigned
+          path: dist/SkyPilot-LiveVision-unsigned.ipa
           if-no-files-found: error
           compression-level: 0
           retention-days: 30

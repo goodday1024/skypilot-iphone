@@ -14,6 +14,7 @@ final class BackgroundVoiceListener: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var lastHeard: String?
     @Published private(set) var partialTranscript = ""
+    private var micOnset = VoiceOnset()
     private var speechWatchdog: Task<Void, Never>?
 
     private var engine = AVAudioEngine()
@@ -149,10 +150,10 @@ final class BackgroundVoiceListener: ObservableObject {
         let inputFormat = input.inputFormat(forBus: 0)
         let route = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
         AgentTrace.log("audio session ready: category=\(session.category.rawValue) mode=\(session.mode.rawValue) sampleRate=\(session.sampleRate) inputCh=\(session.inputNumberOfChannels) inputAvailable=\(session.isInputAvailable) route=\(route) nodeFormat=\(inputFormat.sampleRate)Hz/\(inputFormat.channelCount)ch/\(inputFormat.commonFormat.rawValue)/interleaved=\(inputFormat.isInterleaved)")
-        try Self.installTap(on: input) { [weak self] chunk, level in
+        try Self.installTap(on: input) { [weak self] chunk, level, start in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.process(chunk, level: level)
+                    self?.process(chunk, level: level, start: start)
                 }
             }
         }
@@ -188,7 +189,7 @@ final class BackgroundVoiceListener: ObservableObject {
         hotChunks = 0
     }
 
-    private func process(_ chunk: Data, level: Float) {
+    private func process(_ chunk: Data, level: Float, start: TimeInterval) {
         guard isListening, wantsToListen, !chunk.isEmpty else { return }
         audioChunks += 1
         audioMaxLevel = max(audioMaxLevel, level)
@@ -197,6 +198,7 @@ final class BackgroundVoiceListener: ObservableObject {
             AgentTrace.log("audio: chunks=\(audioChunks) maxLevel=\(audioMaxLevel) peakSample=\(chunk.count)")
         }
         if let realtimeSession {
+            micOnset.observe(level: level, start: start, duration: Double(chunk.count) / 32000)
             realtimeSession.appendAudio(chunk)
             return
         }
@@ -301,7 +303,10 @@ final class BackgroundVoiceListener: ObservableObject {
         case .failed(_, let message): lastError = "实时语音：\(message)"
         default: break
         }
-        agent.receiveSpeech(event)
+        let onset: TimeInterval?
+        if case .began = event { onset = micOnset.take(at: ProcessInfo.processInfo.systemUptime) }
+        else { onset = nil }
+        agent.receiveSpeech(event, localAudio: onset)
         partialTranscript = agent.speech.preview
         if !agent.speech.pending {
             speechWatchdog?.cancel()
@@ -327,6 +332,7 @@ final class BackgroundVoiceListener: ObservableObject {
     }
 
     private func resetSpeech() {
+        micOnset = VoiceOnset()
         clearSpeechPreview()
         PhoneAgent.shared.discardSpeech()
     }
@@ -420,7 +426,7 @@ final class BackgroundVoiceListener: ObservableObject {
 
     nonisolated private static func installTap(
         on input: AVAudioInputNode,
-        onChunk: @escaping @Sendable (Data, Float) -> Void
+        onChunk: @escaping @Sendable (Data, Float, TimeInterval) -> Void
     ) throws {
         let inputFormat = input.outputFormat(forBus: 0)
         guard let converter = AVAudioConverter(from: inputFormat, to: VoiceRecorder.format) else {
@@ -428,7 +434,8 @@ final class BackgroundVoiceListener: ObservableObject {
         }
         var rawLogAt = Date.distantPast
         var rawMax: Float = 0
-        input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { buffer, _ in
+            let start = ProcessInfo.processInfo.systemUptime - Double(buffer.frameLength) / inputFormat.sampleRate
             let target = VoiceRecorder.format
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * target.sampleRate / inputFormat.sampleRate) + 1
             guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
@@ -463,7 +470,7 @@ final class BackgroundVoiceListener: ObservableObject {
                     AgentTrace.log("audio tap raw: inFormat=\(inputFormat.sampleRate)Hz/\(channels)ch common=\(inputFormat.commonFormat.rawValue) interleaved=\(inputFormat.isInterleaved) frames=\(frames) rawMaxRMS=\(rawMax) convertedRMS=\(rms) convertedFrames=\(out.frameLength)")
                 }
             }
-            onChunk(Data(buffer: samples), level)
+            onChunk(Data(buffer: samples), level, start)
         }
     }
 }
